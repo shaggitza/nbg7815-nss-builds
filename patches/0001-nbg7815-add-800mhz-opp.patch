@@ -1,0 +1,18 @@
+--- a/target/linux/qualcommax/files/arch/arm64/boot/dts/qcom/ipq8074-nbg7815.dts
++++ b/target/linux/qualcommax/files/arch/arm64/boot/dts/qcom/ipq8074-nbg7815.dts
+@@ -680,3 +680,15 @@
+ 
+ 	qcom,ath11k-calibration-variant = "Zyxel-NBG7815";
+ };
++
++&cpu_opp_table {
++	/* The bootloader runs the APSS at 800 MHz; the upstream table starts at
++	 * 1017 MHz. Reuse the same CPR corner as 1017 MHz (same voltage, lower
++	 * frequency) so the SoC can idle lower. */
++	opp-800000000 {
++		opp-hz = /bits/ 64 <800000000>;
++		opp-microvolt = <1>;
++		opp-supported-hw = <0xf>;
++		clock-latency-ns = <200000>;
++	};
++};

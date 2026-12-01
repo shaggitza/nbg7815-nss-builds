@@ -1,0 +1,10 @@
+# Fallback on/off fan controller (stock). fanpwm takes the pin over at boot;
+# keep these thresholds sane in case fanpwm is disabled.
+config fanctld 'config'
+	option Enabled '1'
+	option Gpio 'fan'
+	option Debug '0'
+	option Delay '5'
+	option Hits '3'
+	option Temp '55000'
+	option Hyst '3000'

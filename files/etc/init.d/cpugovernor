@@ -1,0 +1,8 @@
+#!/bin/sh /etc/rc.common
+START=99
+
+start() {
+	for p in /sys/devices/system/cpu/cpufreq/policy*; do
+		[ -w "$p/scaling_governor" ] && echo schedutil > "$p/scaling_governor"
+	done
+}

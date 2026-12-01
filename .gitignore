@@ -1,0 +1,5 @@
+/openwrt/
+/out/
+*.bin
+*.itb
+*.manifest

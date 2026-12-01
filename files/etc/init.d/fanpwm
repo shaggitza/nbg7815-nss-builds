@@ -1,0 +1,19 @@
+#!/bin/sh /etc/rc.common
+
+START=95
+USE_PROCD=1
+
+PROG=/usr/sbin/fanpwm
+
+start_service() {
+	# fanctld is the stock on/off controller; fanpwm takes over the pin
+	/etc/init.d/fanctld stop >/dev/null 2>&1
+	procd_open_instance
+	procd_set_param command "$PROG" --freq 8 --min 35 --lo 68 --hi 80
+	procd_set_param respawn 3600 5 0
+	procd_close_instance
+}
+
+stop_service() {
+	echo 1 > /sys/class/gpio/fan/value 2>/dev/null
+}
