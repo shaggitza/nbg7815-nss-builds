@@ -1,31 +1,49 @@
 /*
- * fanpwm - software PWM fan controller for ZyXEL NBG7815 (OpenWrt)
+ * fanpwm - temperature driven fan controller for the ZyXEL NBG7815 (OpenWrt)
  *
- * The board exposes the fan power enable on a single GPIO exported through
- * the gpio-export driver as /sys/class/gpio/fan/value. The kernel has no PWM
- * controller for it, so we bit-bang a duty cycle from userspace.
+ * Hardware (from the ZyXEL GPL DTS):
+ *   GPIO21 - FAN1 enable, driven as PWM through the kernel "pwm-gpio" driver
+ *   GPIO22 - FAN2 enable (this unit has no second fan)
+ *   GPIO25 - FAN1 tachometer (2 pulses per revolution)
+ *   GPIO26 - FAN2 tachometer (not populated)
  *
- * Duty cycle follows the hottest sensor with an exponential moving average,
- * so the fan runs slow (and quiet) when the box is cool and ramps up under
- * load. On SIGTERM/SIGINT the fan is left at 100% as a fail-safe.
+ * The PWM is generated in the kernel (hrtimer, 25 kHz by default), so the
+ * motor runs smooth and silently below full speed. The tachometer is sampled
+ * on a 1 ms tick (the sysfs GPIO poll() interface returns POLLERR on this
+ * SoC), which lets us detect a stalled fan instead of guessing.
  *
- * The PWM is paced with absolute CLOCK_MONOTONIC deadlines so the average
- * period stays correct even when a wakeup overshoots.
+ * Duty follows the hottest sensor with an exponential moving average:
+ * duty_min below --lo, ramping to 100% at --hi. If the tach reports 0 RPM
+ * while the fan is driven, the daemon forces 100% and logs a stall.
+ * On SIGTERM/SIGINT the fan is left at 100%.
  */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
 
-#define GPIO_PATH "/sys/class/gpio/fan/value"
 #define STAT_PATH "/tmp/fanpwm.stat"
+#define LOG_PATH "/tmp/fanpwm.log"
+
+#define TACH_GPIO 25
+#define TACH_PULSES_PER_REV 2
+#define TICK_NS 1000000L /* 1 ms */
 
 static volatile sig_atomic_t stop_flag = 0;
-static int gpio_fd = -1;
+static int tach_fd = -1;
+static int tach_prev = -1;
+static long tach_edges = 0;
+static long tach_edges_total = 0;
+
+static char pwm_dir[300];
+static int duty_fd = -1;
+static long pwm_period_ns = 40000; /* 25 kHz */
 
 static const char *temp_files[] = {
 	"/sys/class/thermal/thermal_zone0/temp",  /* nss-top */
@@ -66,20 +84,148 @@ static int hottest_temp(void)
 	return max;
 }
 
-static void set_fan(int v)
+static void write_file(const char *path, const char *val)
 {
-	if (gpio_fd < 0)
+	int fd = open(path, O_WRONLY);
+	if (fd < 0)
 		return;
-	if (lseek(gpio_fd, 0, SEEK_SET) != 0) {
-		close(gpio_fd);
-		gpio_fd = open(GPIO_PATH, O_WRONLY);
-		if (gpio_fd < 0)
-			return;
+	if (write(fd, val, strlen(val)) < 0) { /* ignore */ }
+	close(fd);
+}
+
+static long ts_diff_ns(const struct timespec *a, const struct timespec *b)
+{
+	return (a->tv_sec - b->tv_sec) * 1000000000L + (a->tv_nsec - b->tv_nsec);
+}
+
+/* find the TLMM gpiochip base so we can export the tach pin by number */
+static int tlmm_base(void)
+{
+	DIR *d = opendir("/sys/class/gpio");
+	struct dirent *e;
+	char path[300], buf[64];
+
+	if (!d)
+		return -1;
+	while ((e = readdir(d))) {
+		int fd, n;
+		if (strncmp(e->d_name, "gpiochip", 8))
+			continue;
+		snprintf(path, sizeof(path), "/sys/class/gpio/%s/label", e->d_name);
+		fd = open(path, O_RDONLY);
+		if (fd < 0)
+			continue;
+		n = read(fd, buf, sizeof(buf) - 1);
+		close(fd);
+		if (n <= 0)
+			continue;
+		buf[n] = 0;
+		if (!strstr(buf, "pinctrl"))
+			continue;
+		snprintf(path, sizeof(path), "/sys/class/gpio/%s/base", e->d_name);
+		fd = open(path, O_RDONLY);
+		if (fd < 0)
+			continue;
+		n = read(fd, buf, sizeof(buf) - 1);
+		close(fd);
+		closedir(d);
+		if (n <= 0)
+			return -1;
+		buf[n] = 0;
+		return atoi(buf);
 	}
-	if (write(gpio_fd, v ? "1" : "0", 1) != 1) {
-		close(gpio_fd);
-		gpio_fd = open(GPIO_PATH, O_WRONLY);
+	closedir(d);
+	return -1;
+}
+
+static int tach_open(void)
+{
+	char path[300], num[16];
+	int base = tlmm_base();
+	int gpio;
+
+	if (base < 0)
+		return -1;
+	gpio = base + TACH_GPIO;
+
+	snprintf(num, sizeof(num), "%d", gpio);
+	write_file("/sys/class/gpio/export", num);
+	snprintf(path, sizeof(path), "/sys/class/gpio/gpio%d/direction", gpio);
+	write_file(path, "in");
+	snprintf(path, sizeof(path), "/sys/class/gpio/gpio%d/edge", gpio);
+	write_file(path, "none");
+	snprintf(path, sizeof(path), "/sys/class/gpio/gpio%d/value", gpio);
+	tach_fd = open(path, O_RDONLY);
+	return tach_fd < 0 ? -1 : 0;
+}
+
+static void tach_sample(void)
+{
+	char b;
+
+	if (tach_fd < 0)
+		return;
+	if (lseek(tach_fd, 0, SEEK_SET) != 0)
+		return;
+	if (read(tach_fd, &b, 1) != 1)
+		return;
+	if (b == '1' && tach_prev == 0) {
+		tach_edges++;
+		tach_edges_total++;
 	}
+	tach_prev = (b == '1');
+}
+
+/* find /sys/class/pwm/pwmchipN, export channel 0 and configure it */
+static int pwm_open(void)
+{
+	DIR *d = opendir("/sys/class/pwm");
+	struct dirent *e;
+	char path[300];
+
+	if (!d)
+		return -1;
+	while ((e = readdir(d))) {
+		if (strncmp(e->d_name, "pwmchip", 7))
+			continue;
+		snprintf(pwm_dir, sizeof(pwm_dir), "/sys/class/pwm/%s/pwm0", e->d_name);
+		if (access(pwm_dir, F_OK) != 0) {
+			snprintf(path, sizeof(path), "/sys/class/pwm/%s/export", e->d_name);
+			write_file(path, "0");
+		}
+		if (access(pwm_dir, F_OK) == 0) {
+			char val[32];
+
+			snprintf(path, sizeof(path), "%s/period", pwm_dir);
+			snprintf(val, sizeof(val), "%ld", pwm_period_ns);
+			write_file(path, val);
+			snprintf(path, sizeof(path), "%s/duty_cycle", pwm_dir);
+			write_file(path, "0");
+			snprintf(path, sizeof(path), "%s/enable", pwm_dir);
+			write_file(path, "1");
+			snprintf(path, sizeof(path), "%s/duty_cycle", pwm_dir);
+			duty_fd = open(path, O_WRONLY);
+			closedir(d);
+			return duty_fd < 0 ? -1 : 0;
+		}
+	}
+	closedir(d);
+	return -1;
+}
+
+static void pwm_set(int duty)
+{
+	char val[32];
+	long ns;
+
+	if (duty < 0)
+		duty = 0;
+	if (duty > 100)
+		duty = 100;
+	ns = pwm_period_ns * duty / 100;
+	snprintf(val, sizeof(val), "%ld", ns);
+	if (duty_fd >= 0 && lseek(duty_fd, 0, SEEK_SET) == 0)
+		write(duty_fd, val, strlen(val));
 }
 
 static void on_signal(int sig)
@@ -88,33 +234,36 @@ static void on_signal(int sig)
 	stop_flag = 1;
 }
 
-static inline void ts_add_ns(struct timespec *ts, long ns)
+static void log_line(const char *fmt, ...)
 {
-	ts->tv_nsec += ns;
-	while (ts->tv_nsec >= 1000000000L) {
-		ts->tv_nsec -= 1000000000L;
-		ts->tv_sec++;
-	}
-}
+	char buf[256];
+	va_list ap;
+	FILE *f;
 
-static void sleep_until(struct timespec *deadline, long ns)
-{
-	ts_add_ns(deadline, ns);
-	while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, deadline, NULL) == EINTR)
-		;
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+
+	f = fopen(LOG_PATH, "a");
+	if (f) {
+		fprintf(f, "%s", buf);
+		fclose(f);
+	}
 }
 
 int main(int argc, char **argv)
 {
-	int freq = 1000;      /* PWM frequency, Hz */
+	int freq = 25000;     /* PWM frequency, Hz (above the audio band) */
 	int duty = 100;       /* current duty, % */
-	int duty_min = 40;    /* below ~40% a 2-wire fan may stall */
+	int duty_min = 35;    /* minimum duty, raised automatically if needed */
 	int t_lo = 68000, t_hi = 80000; /* milli-Celsius */
 	int ema = -1;
-	long period_ns, on_ns;
+	int rpm = 0;
+	int zero_rpm_ticks = 0;
+	int stall_count = 0;
+	int force_full_ticks = 0;
 	int i;
-	struct timespec next;
-	unsigned long cycles = 0;
+	struct timespec now, sec_start;
 	time_t last_stat = 0;
 
 	for (i = 1; i < argc; i++) {
@@ -128,10 +277,10 @@ int main(int argc, char **argv)
 			t_hi = atoi(argv[++i]) * 1000;
 	}
 
-	if (freq < 1)
+	if (freq < 10)
 		freq = 10;
-	if (freq > 50000)
-		freq = 50000;
+	if (freq > 200000)
+		freq = 200000;
 	if (duty_min < 1)
 		duty_min = 1;
 	if (duty_min > 100)
@@ -139,90 +288,105 @@ int main(int argc, char **argv)
 	if (t_hi <= t_lo)
 		t_hi = t_lo + 1000;
 
-	period_ns = 1000000000L / freq;
+	pwm_period_ns = 1000000000L / freq;
 
-	gpio_fd = open(GPIO_PATH, O_WRONLY);
-	if (gpio_fd < 0) {
-		fprintf(stderr, "fanpwm: cannot open %s: %s\n", GPIO_PATH, strerror(errno));
+	if (pwm_open() < 0) {
+		fprintf(stderr, "fanpwm: no pwm-gpio channel found\n");
 		return 1;
 	}
+	if (tach_open() < 0)
+		log_line("fanpwm: tachometer (gpio%d) unavailable, running open loop\n", TACH_GPIO);
 
 	signal(SIGTERM, on_signal);
 	signal(SIGINT, on_signal);
 
 	/* start at full speed so the fan definitely spins up, then settle */
-	set_fan(1);
+	pwm_set(100);
 	{
 		struct timespec ts = { 3, 0 };
 		while (nanosleep(&ts, &ts) == -1 && errno == EINTR && !stop_flag)
 			;
 	}
+	pwm_set(duty);
 
-	clock_gettime(CLOCK_MONOTONIC, &next);
+	clock_gettime(CLOCK_MONOTONIC, &sec_start);
 
 	while (!stop_flag) {
-		int t, target;
+		tach_sample();
+		clock_gettime(CLOCK_MONOTONIC, &now);
 
-		/* keep the motor from stalling at low duty: full speed for 300ms
-		 * once a minute */
-		if (++cycles % ((unsigned long)freq * 60) == 0) {
-			set_fan(1);
-			{
-				struct timespec ts = { 0, 300000000L };
-				while (nanosleep(&ts, &ts) == -1 && errno == EINTR && !stop_flag)
-					;
-			}
-			clock_gettime(CLOCK_MONOTONIC, &next);
-		}
+		if (ts_diff_ns(&now, &sec_start) >= 1000000000L) {
+			long dt = ts_diff_ns(&now, &sec_start);
+			int t, target;
 
-		t = hottest_temp();
-		if (t < 0) {
-			target = 100; /* fail-safe */
-		} else {
-			if (ema < 0)
-				ema = t;
-			else
-				ema = ema + (t - ema) / 5;
-			t = ema;
-			if (t <= t_lo)
-				target = duty_min;
-			else if (t >= t_hi)
+			rpm = (int)((tach_edges * 60L * 1000000000L) /
+				    ((long)TACH_PULSES_PER_REV * dt));
+			tach_edges = 0;
+			sec_start = now;
+
+			t = hottest_temp();
+			if (t < 0) {
 				target = 100;
-			else
-				target = duty_min + (100 - duty_min) * (t - t_lo) / (t_hi - t_lo);
-		}
+			} else {
+				if (ema < 0)
+					ema = t;
+				else
+					ema = ema + (t - ema) / 5;
+				t = ema;
+				if (t <= t_lo)
+					target = duty_min;
+				else if (t >= t_hi)
+					target = 100;
+				else
+					target = duty_min + (100 - duty_min) * (t - t_lo) / (t_hi - t_lo);
+			}
 
-		if (target > duty)
-			duty = target;      /* spin up immediately */
-		else if (target + 5 < duty)
-			duty = target;      /* spin down with a small hysteresis */
+			if (force_full_ticks > 0) {
+				target = 100;
+				force_full_ticks--;
+			}
 
-		on_ns = period_ns * duty / 100;
+			if (target > duty)
+				duty = target;
+			else if (target + 5 < duty)
+				duty = target;
 
-		/* One second worth of cycles, then re-evaluate the duty. */
-		for (i = 0; i < freq && !stop_flag; i++) {
-			set_fan(1);
-			sleep_until(&next, on_ns);
-			set_fan(0);
-			sleep_until(&next, period_ns - on_ns);
-			cycles++;
+			pwm_set(duty);
+
+			if (duty > 5 && rpm == 0) {
+				if (++zero_rpm_ticks >= 3) {
+					zero_rpm_ticks = 0;
+					force_full_ticks = 15;
+					stall_count++;
+					if (duty_min < 50)
+						duty_min += 5;
+					log_line("fanpwm: stall at duty %d%%, forcing 100%%\n", duty);
+				}
+			} else {
+				zero_rpm_ticks = 0;
+			}
+
+			if (time(NULL) != last_stat) {
+				FILE *f = fopen(STAT_PATH, "w");
+				if (f) {
+					fprintf(f, "freq=%d duty=%d temp=%d ema=%d rpm=%d edges=%ld stalls=%d\n",
+						freq, duty, t, ema, rpm, tach_edges_total, stall_count);
+					fclose(f);
+				}
+				last_stat = time(NULL);
+			}
 		}
 
 		{
-			time_t now = time(NULL);
-			if (now != last_stat) {
-				FILE *f = fopen(STAT_PATH, "w");
-				if (f) {
-					fprintf(f, "freq=%d duty=%d temp=%d ema=%d cycles=%lu\n",
-						freq, duty, t, ema, cycles);
-					fclose(f);
-				}
-				last_stat = now;
-			}
+			struct timespec ts = { 0, TICK_NS };
+			nanosleep(&ts, NULL);
 		}
 	}
 
-	set_fan(1);
-	close(gpio_fd);
+	pwm_set(100);
+	if (duty_fd >= 0)
+		close(duty_fd);
+	if (tach_fd >= 0)
+		close(tach_fd);
 	return 0;
 }

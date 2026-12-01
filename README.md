@@ -25,12 +25,16 @@ clones upstream at build time and applies the deltas in this repo.
 2. **Fan control that doesn't scream at idle** (`fanpwm`)
    - The stock `fanctld` is a plain on/off controller that only starts the fan at **75 °C** and
      stops it at 70 °C, so in practice the fan either never runs or runs full speed.
-   - `fanpwm` uses the exported `fan` GPIO for **software PWM at 8 Hz** (below the audio band, so
-     no whine, and ~0 % CPU) with a temperature curve: **35 % up to 68 °C**, ramping linearly to
-     **100 % at 80 °C**, plus a 300 ms 100 % "kick" once a minute so a 2-wire fan can't stall at
-     low duty, and a fail-safe 100 % if the sensors can't be read.
-   - Measured on this unit: the fan buys about **1–2 °C** at idle; it is not a miracle worker, but
-     it is silent.
+   - The fan enable (GPIO21) is driven as a **25 kHz PWM by the kernel** (`pwm-gpio`, hrtimer
+     based) instead of the old gpio-export line: the motor runs smoothly below full speed and the
+     switching is above the audio band, with ~0.15 % CPU overhead measured end to end.
+   - `fanpwm` follows the hottest thermal zone with an exponential moving average: **35 % up to
+     68 °C**, ramping to **100 % at 80 °C**.
+   - The fan tachometer (GPIO25, 2 pulses/rev) is sampled on a 1 ms tick: if the fan reports
+     **0 RPM while it is driven**, the daemon forces 100 %, raises the floor and logs a stall, so a
+     low duty cycle can never silently stop the motor. Measured: 0 edges with the fan off,
+     ~5–7k RPM in normal operation (this is a small high-speed blower).
+   - On this unit FAN2 (GPIO22/GPIO26) is not populated; the vendor DTS has headers for both.
 
 3. **Small defaults we like**: fan fallback thresholds at 55/52 °C, and Wi-Fi power save enabled on
    the STA interface (not in the image, applied at runtime).
@@ -92,8 +96,9 @@ bootloader; keep that in mind before flashing anything experimental.
   feature we keep.
 - The fan has **no tachometer** on any GPIO, so RPM can't be measured — only the duty cycle.
 - 48-hour stability of the 800 MHz OPP has not been proven yet (it's a beta, remember).
-- `fanpwm` is a userspace daemon; a kernel `pwm-gpio` driver exists in 6.12 (`CONFIG_PWM_GPIO`) and
-  would allow a clean 20 kHz PWM, but `CONFIG_PWM` is disabled in this target. Possible future work.
+- The fan is driven by a kernel `pwm-gpio` channel, so `CONFIG_PWM` and `CONFIG_PWM_GPIO` are
+  enabled for this target and the old `gpio-export` fan node is gone. Anything that expects
+  `/sys/class/gpio/fan` will not find it any more.
 
 ## Credits
 

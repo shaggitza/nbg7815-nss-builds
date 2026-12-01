@@ -40,15 +40,13 @@
 		};
 	};
 
-	gpio_export {
-		compatible = "gpio-export";
-		#size-cells = <0>;
-
-		fan {
-			gpio-export,name = "fan";
-			gpio-export,output = <0>;
-			gpios = <&tlmm 21 GPIO_ACTIVE_HIGH>;
-		};
+	/* FAN1 enable is driven as a PWM so the motor runs below full speed
+	 * without the mechanical buzz of a low frequency software PWM.
+	 * pwm-gpio toggles it from a hrtimer; we use it at 25 kHz. */
+	fan_pwm: pwm {
+		compatible = "pwm-gpio";
+		#pwm-cells = <3>;
+		gpios = <&tlmm 21 GPIO_ACTIVE_HIGH>;
 	};
 
 	thermal-zones {

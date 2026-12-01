@@ -17,8 +17,8 @@ cd "$SRC"
 cp ../config/nbg7815-config .config
 echo "CONFIG_PACKAGE_fanpwm=y" >> .config
 
-# board DTS: add the 800 MHz OPP so the CPU can idle lower than 1017 MHz
-patch -p1 --forward < ../patches/0001-nbg7815-add-800mhz-opp.patch
+# board DTS: 800 MHz OPP + the fan pin driven as a kernel PWM (pwm-gpio)
+patch -p1 --forward < ../patches/0001-nbg7815-fan-pwm-and-800mhz-opp.patch
 
 # our package
 rm -rf package/fanpwm
@@ -28,10 +28,24 @@ cp -a ../package/fanpwm package/fanpwm
 mkdir -p files
 cp -a ../files/. files/
 
+# kernel options: PWM framework + pwm-gpio for the fan, and explicit "n" for
+# the PWM-capable LED drivers that become visible once PWM is enabled (kconfig
+# would otherwise stop on those new symbols)
+for sym in "CONFIG_PWM=y" "CONFIG_PWM_GPIO=y" \
+           "# CONFIG_LEDS_QCOM_LPG is not set" \
+           "# CONFIG_LEDS_PWM is not set" \
+           "# CONFIG_LEDS_PWM_MULTICOLOR is not set"; do
+	grep -qxF "$sym" target/linux/qualcommax/config-6.12 || echo "$sym" >> target/linux/qualcommax/config-6.12
+done
+
 make defconfig
 ./scripts/feeds update -a
 ./scripts/feeds install -a
 make defconfig
+
+# sync the kernel config non-interactively (new symbols introduced by PWM)
+yes "" | make kernel_oldconfig
+
 make download -j"$(nproc)" || echo "warn: some downloads failed, continuing"
 make -j"$(nproc)"
 
