@@ -78,10 +78,15 @@ bootloader; keep that in mind before flashing anything experimental.
 
 ## Known limitations
 
-- **No `cpuidle` idle states.** `CONFIG_ARM_PSCI_CPUIDLE` is built but upstream `ipq8074.dtsi` has
-  no `idle-states`, and the PSCI suspend parameter is vendor/QSDK specific. We did not guess it:
-  a wrong value can hang the box at idle. If someone finds the QSDK/ZyXEL GPL DTS, this is the next
-  win (power collapse at idle).
+- **No `cpuidle` idle states — on purpose.** The ZyXEL GPL source shows the vendor DTS does define
+  one PSCI state (`0x0010000`) but marks it `status = "disabled"`, and CPU0 has an empty
+  `cpu-idle-states`; the stock firmware does not power-collapse either. We checked the vendor
+  source before touching it, and adding it would be an experiment with a hang risk for ~1 °C, so we
+  left it out. If someone wants to try it anyway, the vendor value is `0x0010000`
+  (entry 100 us / exit 700 us / min residency 2000 us).
+- **Only one fan is populated.** The board has two fan headers (GPIO21/GPIO22) with a tachometer on
+  GPIO25/26. On this unit FAN2 is absent (its tach never toggles even with GPIO22 high); FAN1's
+  tach on GPIO25 works (0 pulses when the fan is stopped).
 - The **10G PHY (AQR113C) runs at ~62–65 °C** even with the port unlinked. It is a heat source in
   the same chassis; if you don't need 10G you can power the interface down, but the port is a
   feature we keep.
