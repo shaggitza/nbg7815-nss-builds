@@ -257,6 +257,8 @@ int main(int argc, char **argv)
 	int duty = 100;       /* current duty, % */
 	int duty_min = 35;    /* minimum duty, raised automatically if needed */
 	int t_lo = 68000, t_hi = 80000; /* milli-Celsius */
+	int off_below = 0;    /* 0 = never turn the fan fully off */
+	int fan_enabled = 1;
 	int ema = -1;
 	int rpm = 0;
 	int zero_rpm_ticks = 0;
@@ -275,6 +277,8 @@ int main(int argc, char **argv)
 			t_lo = atoi(argv[++i]) * 1000;
 		else if (!strcmp(argv[i], "--hi") && i + 1 < argc)
 			t_hi = atoi(argv[++i]) * 1000;
+		else if (!strcmp(argv[i], "--off-below") && i + 1 < argc)
+			off_below = atoi(argv[++i]) * 1000;
 	}
 
 	if (freq < 10)
@@ -325,7 +329,19 @@ int main(int argc, char **argv)
 			sec_start = now;
 
 			t = hottest_temp();
-			if (t < 0) {
+
+			/* optional: stop the fan completely while the box is cool,
+			 * with 3 C hysteresis so it does not chatter */
+			if (off_below > 0 && t > 0) {
+				if (!fan_enabled && t >= off_below)
+					fan_enabled = 1;
+				else if (fan_enabled && t < off_below - 3000)
+					fan_enabled = 0;
+			}
+
+			if (off_below > 0 && !fan_enabled) {
+				target = 0;
+			} else if (t < 0) {
 				target = 100;
 			} else {
 				if (ema < 0)
@@ -353,7 +369,7 @@ int main(int argc, char **argv)
 
 			pwm_set(duty);
 
-			if (duty > 5 && rpm == 0) {
+			if (duty > 5 && rpm < 1000) {
 				if (++zero_rpm_ticks >= 3) {
 					zero_rpm_ticks = 0;
 					force_full_ticks = 15;
