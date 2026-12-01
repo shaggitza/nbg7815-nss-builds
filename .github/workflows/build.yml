@@ -96,3 +96,5 @@ jobs:
             out/*factory*.bin
             out/sha256sums.txt
             out/*.manifest
+
+# build workflow
