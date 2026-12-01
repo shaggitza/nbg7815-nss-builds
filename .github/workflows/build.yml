@@ -86,8 +86,37 @@ jobs:
             with the deltas from this repository:
 
             - CPU frequency scaling: `schedutil` governor + 800 MHz OPP (upstream starts at 1017 MHz)
-            - `fanpwm`: quiet 8 Hz soft-PWM fan curve (35 % → 100 % over 68–80 °C) instead of the
-              stock 75 °C on/off controller
+            - `fanpwm`: kernel `pwm-gpio` fan control at 25 kHz (above the audible band) with
+              tachometer stall detection. Fan stays off below 72 °C (3 °C hysteresis), runs at an
+              18 % floor above it and ramps to 100 % at 85 °C, instead of the stock 75 °C on/off
+              controller
+            - `ath11k`: `AP/VLAN` + `VLAN_OFFLOAD` enabled on both radios
+
+            ## ⚠️ Kernel modules (kmods) do NOT carry over
+
+            This image runs a **custom kernel** (NSS patches, custom DTS, PWM fan, OPP changes).
+            OpenWrt ties every `kmod-*` package to the exact kernel build through the kernel
+            package version, e.g. `kernel=6.12.118~<config-hash>`. That hash is derived from the
+            kernel configuration, so it changes whenever the kernel config changes — including
+            between two builds of this repository.
+
+            Practical consequences:
+
+            - **Kernel modules from the official OpenWrt feeds will not install** — `apk`/`opkg`
+              rejects them with `breaks: kmod-… [kernel=6.12.118~<other-hash>]`. This is expected,
+              not a bug in the image.
+            - The same applies to kmods built from **any other build**, including earlier beta
+              releases of this repository. Re-flashing this image invalidates kmods you previously
+              installed into `/overlay`.
+            - **You must rebuild the kmods you need** (`kmod-usb-*`, `kmod-nft-*`,
+              `kmod-wireguard`, `kmod-macvlan`, `kmod-tun`, …) against this exact tree/config,
+              then install them. Userspace packages (LuCI apps, daemons, libraries) are unaffected
+              and work normally from the standard feeds.
+
+            If you do not want to rebuild kernel modules, stay on a build whose kernel matches
+            your existing kmods.
+
+            ## Flashing
 
             Flash with `sysupgrade` (config kept by default). Verify the SHA256 from
             `sha256sums.txt`. Keep a UART adapter around.
