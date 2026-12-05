@@ -49,7 +49,9 @@ make defconfig
 make defconfig
 
 # sync the kernel config non-interactively (new symbols introduced by PWM)
-yes "" | make kernel_oldconfig
+# (fed through process substitution: with "yes | make" and pipefail, yes dies of
+# SIGPIPE when make exits and the script fails even though oldconfig succeeded)
+make kernel_oldconfig < <(yes "")
 
 make download -j"$(nproc)" || echo "warn: some downloads failed, continuing"
 make -j"$(nproc)"
