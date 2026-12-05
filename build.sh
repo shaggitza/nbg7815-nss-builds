@@ -36,12 +36,17 @@ cp -a ../files/. files/
 # kernel options: PWM framework + pwm-gpio for the fan, and explicit "n" for
 # the PWM-capable LED drivers that become visible once PWM is enabled (kconfig
 # would otherwise stop on those new symbols)
-for sym in "CONFIG_PWM=y" "CONFIG_PWM_GPIO=y" \
-           "# CONFIG_LEDS_QCOM_LPG is not set" \
-           "# CONFIG_LEDS_PWM is not set" \
-           "# CONFIG_LEDS_PWM_MULTICOLOR is not set"; do
-	grep -qxF "$sym" target/linux/qualcommax/config-6.12 || echo "$sym" >> target/linux/qualcommax/config-6.12
-done
+add_kernel_syms() {
+	local sym
+	for sym in "CONFIG_PWM=y" "CONFIG_PWM_GPIO=y" \
+	           "# CONFIG_PWM_IPQ is not set" \
+	           "# CONFIG_LEDS_QCOM_LPG is not set" \
+	           "# CONFIG_LEDS_PWM is not set" \
+	           "# CONFIG_LEDS_PWM_MULTICOLOR is not set"; do
+		grep -qxF "$sym" target/linux/qualcommax/config-6.12 || echo "$sym" >> target/linux/qualcommax/config-6.12
+	done
+}
+add_kernel_syms
 
 make defconfig
 ./scripts/feeds update -a
@@ -52,6 +57,11 @@ make defconfig
 # (fed through process substitution: with "yes | make" and pipefail, yes dies of
 # SIGPIPE when make exits and the script fails even though oldconfig succeeded)
 make kernel_oldconfig < <(yes "")
+# kernel_oldconfig rewrites config-6.12 and drops symbols that were invisible
+# at that point (e.g. LEDS_QCOM_LPG, which only appears once the package
+# selections enable its dependencies); the real kernel build would then stop
+# at that prompt in syncconfig, so put them back
+add_kernel_syms
 
 make download -j"$(nproc)" || echo "warn: some downloads failed, continuing"
 # on failure, rerun single-threaded and verbose so the log shows the real error
