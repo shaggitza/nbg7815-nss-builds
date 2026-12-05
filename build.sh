@@ -54,7 +54,8 @@ make defconfig
 make kernel_oldconfig < <(yes "")
 
 make download -j"$(nproc)" || echo "warn: some downloads failed, continuing"
-make -j"$(nproc)"
+# on failure, rerun single-threaded and verbose so the log shows the real error
+make -j"$(nproc)" || make -j1 V=s
 
 echo "=== images ==="
 ls -l bin/targets/qualcommax/ipq807x/
