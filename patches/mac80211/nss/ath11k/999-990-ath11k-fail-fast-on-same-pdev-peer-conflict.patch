@@ -1,0 +1,296 @@
+From: shaggitza <shaggitza@users.noreply.github.com>
+Subject: [PATCH] wifi: ath11k: fail fast on same-pdev peer conflicts, reap
+ orphan peers and back off repeated peer-create timeouts
+
+999-900-bss-transition-handling.patch moves the peer list and the peer
+rhash tables from ath11k_base to the per-pdev struct ath11k. Upstream
+commit d673cb6fe6c0 ("wifi: ath11k: fix peer addition/deletion error on
+sta band migration") tolerates an existing peer with the same MAC on a
+different vdev because, with the per-soc table, that peer lives on the
+*other* band (other pdev), which the firmware allows. With the per-pdev
+table the loose match can only hit a peer on the *same* pdev, which the
+firmware does not allow: the WMI peer create is dropped, no peer map
+event arrives and ath11k_wait_for_peer_created() sleeps 3 s holding
+conf_mutex and the wiphy mutex. On the way it also strips the other
+vdev's (live) peer from the rhash tables and marks it delete_in_progress.
+
+A station that sends auth to every BSS of a radio and never ACKs the
+response keeps one half-added peer on one BSS and makes every peer create
+on the other BSSes time out. hostapd ends up permanently blocked in
+NL80211_CMD_NEW_STATION, drops nl80211 events and no client can
+associate on any band. Before the rhash rework (7b0c70d92a43) upstream
+refused such a create immediately with ath11k_peer_find_by_pdev_idx().
+
+Before sending the WMI peer create:
+ - if a mac80211 station already owns a peer with this address on any
+   vdev of this pdev, return -EBUSY right away (no WMI, no wait, the
+   other vdev's peer is left intact);
+ - if the address only exists as an orphan (sta == NULL: mapped by the
+   firmware after an earlier create had already timed out), delete it
+   from the firmware first;
+ - after a create that times out, reject further creates for that address
+   on this pdev for 5/10/20/30 s (forgotten after 5 min or on success),
+   so a peer that the firmware keeps refusing for some other reason costs
+   at most one 3 s wait per backoff window instead of one per frame.
+
+Signed-off-by: shaggitza <shaggitza@users.noreply.github.com>
+---
+diff --git a/drivers/net/wireless/ath/ath11k/core.h b/drivers/net/wireless/ath/ath11k/core.h
+index 72d9249..1dd38e0 100644
+--- a/drivers/net/wireless/ath/ath11k/core.h
++++ b/drivers/net/wireless/ath/ath11k/core.h
+@@ -724,6 +724,8 @@ struct ath11k_rx_buf_id {
+ 	int used_buf_id;
+ };
+ 
++#define ATH11K_PEER_CREATE_BACKOFF_SLOTS	8
++
+ struct ath11k {
+ 	struct ath11k_base *ab;
+ 	struct ath11k_pdev *pdev;
+@@ -855,6 +857,19 @@ struct ath11k {
+ 	struct list_head peers;
+ 	wait_queue_head_t peer_mapping_wq;
+ 
++	/* Recently failed peer creations (firmware never mapped the peer).
++	 * Used to back off repeated attempts for the same address so that a
++	 * single misbehaving station cannot keep the conf_mutex/wiphy lock
++	 * (and therefore hostapd) blocked in 3 s peer-map waits.
++	 * Protected by conf_mutex.
++	 */
++	struct ath11k_peer_create_backoff {
++		u8 addr[ETH_ALEN];
++		u8 failures;
++		unsigned long last_fail;
++		unsigned long until;
++	} peer_create_backoff[ATH11K_PEER_CREATE_BACKOFF_SLOTS];
++
+ 	struct ath11k_wow wow;
+ 	struct completion target_suspend;
+ 	bool target_suspend_ack;
+diff --git a/drivers/net/wireless/ath/ath11k/peer.c b/drivers/net/wireless/ath/ath11k/peer.c
+index d0ae536..7fa9340 100644
+--- a/drivers/net/wireless/ath/ath11k/peer.c
++++ b/drivers/net/wireless/ath/ath11k/peer.c
+@@ -838,6 +838,178 @@ static int ath11k_wait_for_peer_created(struct ath11k *ar, int vdev_id, const u8
+ 	return ath11k_wait_for_peer_common(ar, vdev_id, addr, true);
+ }
+ 
++/* Backoff after a peer create that the firmware never acknowledged:
++ * 5 s, 10 s, 20 s, then 30 s per further failure. The history is
++ * forgotten 5 minutes after the last failure or on the first success.
++ */
++#define ATH11K_PEER_CREATE_BACKOFF_BASE		(5 * HZ)
++#define ATH11K_PEER_CREATE_BACKOFF_MAX		(30 * HZ)
++#define ATH11K_PEER_CREATE_BACKOFF_FORGET	(300 * HZ)
++
++static struct ath11k_peer_create_backoff *
++ath11k_peer_create_backoff_find(struct ath11k *ar, const u8 *addr)
++{
++	int i;
++
++	lockdep_assert_held(&ar->conf_mutex);
++
++	for (i = 0; i < ATH11K_PEER_CREATE_BACKOFF_SLOTS; i++) {
++		struct ath11k_peer_create_backoff *b = &ar->peer_create_backoff[i];
++
++		if (b->failures && ether_addr_equal(b->addr, addr))
++			return b;
++	}
++
++	return NULL;
++}
++
++static bool ath11k_peer_create_backoff_active(struct ath11k *ar, const u8 *addr)
++{
++	struct ath11k_peer_create_backoff *b;
++
++	b = ath11k_peer_create_backoff_find(ar, addr);
++	if (!b)
++		return false;
++
++	if (time_after(jiffies, b->last_fail + ATH11K_PEER_CREATE_BACKOFF_FORGET)) {
++		memset(b, 0, sizeof(*b));
++		return false;
++	}
++
++	return time_before(jiffies, b->until);
++}
++
++static void ath11k_peer_create_backoff_fail(struct ath11k *ar, const u8 *addr)
++{
++	struct ath11k_peer_create_backoff *b, *oldest = NULL;
++	unsigned long delay;
++	int i;
++
++	b = ath11k_peer_create_backoff_find(ar, addr);
++	if (!b) {
++		for (i = 0; i < ATH11K_PEER_CREATE_BACKOFF_SLOTS; i++) {
++			b = &ar->peer_create_backoff[i];
++			if (!b->failures)
++				break;
++			if (!oldest || time_before(b->last_fail, oldest->last_fail))
++				oldest = b;
++			b = NULL;
++		}
++		if (!b)
++			b = oldest;
++		memset(b, 0, sizeof(*b));
++		ether_addr_copy(b->addr, addr);
++	}
++
++	if (b->failures < U8_MAX)
++		b->failures++;
++
++	delay = ATH11K_PEER_CREATE_BACKOFF_BASE << min_t(u8, b->failures - 1, 3);
++	delay = min_t(unsigned long, delay, ATH11K_PEER_CREATE_BACKOFF_MAX);
++
++	b->last_fail = jiffies;
++	b->until = jiffies + delay;
++
++	ath11k_warn(ar->ab,
++		    "peer %pM create not acknowledged by firmware (%u in a row), rejecting new attempts for %u ms\n",
++		    addr, b->failures, jiffies_to_msecs(delay));
++}
++
++static void ath11k_peer_create_backoff_clear(struct ath11k *ar, const u8 *addr)
++{
++	struct ath11k_peer_create_backoff *b;
++
++	b = ath11k_peer_create_backoff_find(ar, addr);
++	if (b)
++		memset(b, 0, sizeof(*b));
++}
++
++static bool ath11k_peer_addr_is_own_vif(struct ath11k *ar, const u8 *addr)
++{
++	struct ath11k_vif *arvif;
++
++	lockdep_assert_held(&ar->conf_mutex);
++
++	list_for_each_entry(arvif, &ar->arvifs, list)
++		if (arvif->vif && ether_addr_equal(arvif->vif->addr, addr))
++			return true;
++
++	return false;
++}
++
++#define ATH11K_PEER_MAX_ORPHANS	4
++
++/* The firmware keeps one peer per MAC address per pdev: a WMI peer create
++ * for an address that already has a peer on another vdev of the same pdev
++ * is silently dropped (no peer map event), and the caller then sleeps 3 s in
++ * ath11k_wait_for_peer_created() while holding conf_mutex and the wiphy
++ * mutex. With a station that sends auth to every BSS of a radio, this keeps
++ * hostapd permanently blocked.
++ *
++ * Before sending the create:
++ *  - if the address is owned by a mac80211 station on any vdev of this pdev,
++ *    refuse immediately (-EBUSY); mac80211/hostapd remove that station on
++ *    their own (auth timeout, deauth, inactivity) and the next attempt works;
++ *  - if it only exists as an orphan (mapped by the firmware after an earlier
++ *    create timed out, so no mac80211 station references it), delete it from
++ *    the firmware first so it cannot block this and every later attempt.
++ */
++static int ath11k_peer_create_resolve_conflicts(struct ath11k *ar,
++						const struct peer_create_params *param)
++{
++	struct ath11k_base *ab = ar->ab;
++	struct ath11k_peer *peer;
++	int orphan_vdev[ATH11K_PEER_MAX_ORPHANS];
++	int num_orphans = 0, owned_vdev = -1;
++	int i, ret;
++
++	lockdep_assert_held(&ar->conf_mutex);
++
++	/* the vdev self peer (AP/STA vif address) is never a station */
++	if (ath11k_peer_addr_is_own_vif(ar, param->peer_addr))
++		return 0;
++
++	spin_lock_bh(&ab->base_lock);
++	list_for_each_entry(peer, &ar->peers, list) {
++		if (!ether_addr_equal(peer->addr, param->peer_addr))
++			continue;
++
++		if (peer->sta) {
++			owned_vdev = peer->vdev_id;
++			break;
++		}
++
++		if (num_orphans < ATH11K_PEER_MAX_ORPHANS)
++			orphan_vdev[num_orphans++] = peer->vdev_id;
++	}
++	spin_unlock_bh(&ab->base_lock);
++
++	if (owned_vdev >= 0) {
++		if (owned_vdev == param->vdev_id)
++			return -EINVAL;
++
++		ath11k_dbg(ab, ATH11K_DBG_MAC,
++			   "peer %pM already present on vdev %d of this pdev, refusing create on vdev %d\n",
++			   param->peer_addr, owned_vdev, param->vdev_id);
++		return -EBUSY;
++	}
++
++	for (i = 0; i < num_orphans; i++) {
++		ath11k_warn(ab, "removing orphan peer %pM from vdev %d before create on vdev %d\n",
++			    param->peer_addr, orphan_vdev[i], param->vdev_id);
++
++		ret = __ath11k_peer_delete(ar, orphan_vdev[i], param->peer_addr);
++		if (ret) {
++			ath11k_warn(ab, "failed to remove orphan peer %pM vdev %d: %d\n",
++				    param->peer_addr, orphan_vdev[i], ret);
++			ath11k_peer_create_backoff_fail(ar, param->peer_addr);
++			return -EBUSY;
++		}
++	}
++
++	return 0;
++}
++
+ int ath11k_peer_create(struct ath11k *ar, struct ath11k_vif *arvif,
+ 		       struct ieee80211_sta *sta, struct peer_create_params *param)
+ {
+@@ -858,6 +1030,17 @@ int ath11k_peer_create(struct ath11k *ar, struct ath11k_vif *arvif,
+ 		return -ENOBUFS;
+ 	}
+ 
++	if (ath11k_peer_create_backoff_active(ar, param->peer_addr)) {
++		ath11k_dbg(ab, ATH11K_DBG_MAC,
++			   "peer %pM create on vdev %d rejected: backing off after firmware timeouts\n",
++			   param->peer_addr, param->vdev_id);
++		return -EBUSY;
++	}
++
++	ret = ath11k_peer_create_resolve_conflicts(ar, param);
++	if (ret)
++		return ret;
++
+ #ifdef CPTCFG_ATH11K_NSS_SUPPORT
+ 	mutex_lock(&ab->base_ast_lock);
+ #endif
+@@ -913,8 +1096,14 @@ int ath11k_peer_create(struct ath11k *ar, struct ath11k_vif *arvif,
+ 
+ 	ret = ath11k_wait_for_peer_created(ar, param->vdev_id,
+ 					   param->peer_addr);
+-	if (ret)
++	if (ret) {
++		/* If the firmware maps the peer later it shows up with
++		 * peer->sta == NULL and is removed as an orphan by the next
++		 * create for this address.
++		 */
++		ath11k_peer_create_backoff_fail(ar, param->peer_addr);
+ 		return ret;
++	}
+ 
+ 	mutex_lock(&ar->tbl_mtx_lock);
+ 	spin_lock_bh(&ab->base_lock);
+@@ -970,6 +1159,8 @@ int ath11k_peer_create(struct ath11k *ar, struct ath11k_vif *arvif,
+ 	spin_unlock_bh(&ab->base_lock);
+ 	mutex_unlock(&ar->tbl_mtx_lock);
+ 
++	ath11k_peer_create_backoff_clear(ar, param->peer_addr);
++
+ 	return 0;
+ 
+ cleanup:

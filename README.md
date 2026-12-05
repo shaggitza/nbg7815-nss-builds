@@ -39,6 +39,18 @@ clones upstream at build time and applies the deltas in this repo.
 3. **Small defaults we like**: fan fallback thresholds at 55/52 °C, and Wi-Fi power save enabled on
    the STA interface (not in the image, applied at runtime).
 
+4. **ath11k: one bad client can no longer wedge Wi-Fi**
+   (`patches/mac80211/nss/ath11k/999-990-*.patch`)
+   - The fork's `999-900-bss-transition-handling.patch` makes the peer table per radio (pdev).
+     When a station already has a peer on one BSS of a radio and then authenticates to another
+     BSS of the *same* radio, the driver sent a peer create the firmware never answers and slept
+     3 s holding the wiphy lock. A station that auths to every BSS every ~3 s kept hostapd
+     blocked permanently (D state, nl80211 drops, nobody could associate on either band).
+   - Now such a create is refused immediately (`-EBUSY`, hostapd answers the auth with status 17),
+     orphan peers left by earlier timeouts are deleted from firmware before a new create, and an
+     address whose create times out is backed off for 5/10/20/30 s.
+   - `999-991-*.patch` only improves the "failed to allocate nss ext vdev" message (see below).
+
 Nothing else is changed: NSS firmware/offload, the switch, Wi-Fi calibration and the CPR tables are
 all upstream.
 
@@ -96,6 +108,14 @@ bootloader; keep that in mind before flashing anything experimental.
   feature we keep.
 - The fan has **no tachometer** on any GPIO, so RPM can't be measured — only the duty cycle.
 - 48-hour stability of the 800 MHz OPP has not been proven yet (it's a beta, remember).
+- **NSS ext vdevs (AP_VLAN / multi-PSK `wifi-vlan`) are limited by the closed NSS firmware.**
+  Every AP_VLAN interface needs an NSS dynamic interface of type `WIFI_EXT_VDEV_VLAN`; when the
+  firmware NACKs the allocation, ath11k fails the interface and hostapd fails the whole radio
+  (`failed to allocate nss ext vdev` / `Interface initialization failed`). There is no driver
+  constant or module parameter to raise: `NSS_WIFI_EXT_VDEV_MAX 16` in qca-nss-drv only sizes the
+  stats table. In practice 6 VLANs on 2.4 GHz work and adding 6 more on 5 GHz does not; keep the
+  multi-PSK VLANs on one radio. With patch 999-991 the warning prints how many ext vdevs were
+  already allocated, which gives the exact limit on the next failure.
 - The fan is driven by a kernel `pwm-gpio` channel, so `CONFIG_PWM` and `CONFIG_PWM_GPIO` are
   enabled for this target and the old `gpio-export` fan node is gone. Anything that expects
   `/sys/class/gpio/fan` will not find it any more.
