@@ -20,6 +20,11 @@ echo "CONFIG_PACKAGE_fanpwm=y" >> .config
 # board DTS: 800 MHz OPP + the fan pin driven as a kernel PWM (pwm-gpio)
 patch -p1 --forward < ../patches/0001-nbg7815-fan-pwm-and-800mhz-opp.patch
 
+# ath11k driver fixes (peer-create wedge, NSS ext vdev diagnostics). They go into
+# the mac80211 package's NSS ath11k patch dir and are applied by the package
+# build after the fork's own NSS patches (999-990+ sorts after 999-920).
+cp ../patches/mac80211/nss/ath11k/*.patch package/kernel/mac80211/patches/nss/ath11k/
+
 # our package
 rm -rf package/fanpwm
 cp -a ../package/fanpwm package/fanpwm
