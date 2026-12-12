@@ -38,6 +38,10 @@ cp ../patches/fullcone/firewall4/*.patch package/network/config/firewall4/patche
 sed -i 's/^\(\s*\)+kmod-nft-nat \\$/\1+kmod-nft-nat +kmod-nft-fullcone \\/' \
 	package/network/config/firewall4/Makefile
 grep -q 'kmod-nft-fullcone' package/network/config/firewall4/Makefile
+# the libnftnl patch touches src/Makefile.am: regenerate autotools like
+# ImmortalWrt does (the tarball's automake version is not on the build host)
+grep -q '^PKG_FIXUP' package/libs/libnftnl/Makefile || sed -i 's/^PKG_INSTALL:=1$/PKG_FIXUP:=autoreconf\nPKG_INSTALL:=1/' package/libs/libnftnl/Makefile
+grep -q '^PKG_FIXUP:=autoreconf' package/libs/libnftnl/Makefile
 
 # our package
 rm -rf package/fanpwm

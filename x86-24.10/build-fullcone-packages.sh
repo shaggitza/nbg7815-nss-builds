@@ -56,6 +56,10 @@ sed -i "s/^PKG_RELEASE:=.*/PKG_RELEASE:=${BUMP}/" \
 # firewall4 pulls the kmod in, like ImmortalWrt does
 sed -i 's/^\(\s*\)+kmod-nft-nat \\$/\1+kmod-nft-nat +kmod-nft-fullcone \\/' $B/network/config/firewall4/Makefile
 grep -q 'kmod-nft-fullcone' $B/network/config/firewall4/Makefile
+# the libnftnl patch touches src/Makefile.am: regenerate autotools like
+# ImmortalWrt does (the tarball's automake version is not on the build host)
+grep -q '^PKG_FIXUP' $B/libs/libnftnl/Makefile || sed -i 's/^PKG_INSTALL:=1$/PKG_FIXUP:=autoreconf\nPKG_INSTALL:=1/' $B/libs/libnftnl/Makefile
+grep -q '^PKG_FIXUP:=autoreconf' $B/libs/libnftnl/Makefile
 
 rm -rf package/fullconenat-nft
 cp -a "$REPO/package/fullconenat-nft" package/fullconenat-nft
