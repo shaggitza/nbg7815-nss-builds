@@ -25,6 +25,20 @@ patch -p1 --forward < ../patches/0001-nbg7815-fan-pwm-and-800mhz-opp.patch
 # build after the fork's own NSS patches (999-990+ sorts after 999-920).
 cp ../patches/mac80211/nss/ath11k/*.patch package/kernel/mac80211/patches/nss/ath11k/
 
+# full-cone NAT for fw4 (patches from ImmortalWrt, pinned: see patches/fullcone/README.md)
+# kmod-nft-fullcone + the fullcone expression in libnftnl/nftables + the
+# defaults.fullcone switch in firewall4. Off unless the config enables it.
+rm -rf package/fullconenat-nft
+cp -a ../package/fullconenat-nft package/fullconenat-nft
+mkdir -p package/libs/libnftnl/patches package/network/utils/nftables/patches \
+	package/network/config/firewall4/patches
+cp ../patches/fullcone/openwrt-25.12/libnftnl/*.patch package/libs/libnftnl/patches/
+cp ../patches/fullcone/openwrt-25.12/nftables/*.patch package/network/utils/nftables/patches/
+cp ../patches/fullcone/firewall4/*.patch package/network/config/firewall4/patches/
+sed -i 's/^\(\s*\)+kmod-nft-nat \\$/\1+kmod-nft-nat +kmod-nft-fullcone \\/' \
+	package/network/config/firewall4/Makefile
+grep -q 'kmod-nft-fullcone' package/network/config/firewall4/Makefile
+
 # our package
 rm -rf package/fanpwm
 cp -a ../package/fanpwm package/fanpwm

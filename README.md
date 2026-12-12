@@ -51,6 +51,16 @@ clones upstream at build time and applies the deltas in this repo.
      address whose create times out is backed off for 5/10/20/30 s.
    - `999-991-*.patch` only improves the "failed to allocate nss ext vdev" message (see below).
 
+5. **Full-cone NAT + hairpin for fw4** (off by default)
+   - `kmod-nft-fullcone` and the `fullcone` expression in libnftnl/nftables/firewall4, from
+     ImmortalWrt with pinned commits (`patches/fullcone/README.md`), plus two module fixes of ours
+     (hairpin SNAT address, conntrack notifier shared with ECM).
+   - Enable with `fullcone/uci-fullcone.sh` (sets `defaults.fullcone=1` and installs the hairpin
+     rules); details, risks and the x86 / OpenWrt 24.10.5 package build are in
+     [`fullcone/README.md`](fullcone/README.md).
+   - Also built in: macvlan, tun, ipt-ipset, nf-ipvs, nf-conncount, ip6tables, ipt-conntrack,
+     ipt-conntrack-extra, ipt-core, ipt-ipopt, nf-ipt, nf-ipt6, nft-bridge, nft-compat.
+
 Nothing else is changed: NSS firmware/offload, the switch, Wi-Fi calibration and the CPR tables are
 all upstream.
 

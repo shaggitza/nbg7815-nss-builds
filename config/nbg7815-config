@@ -73,3 +73,22 @@ CONFIG_PACKAGE_bluez-tools=y
 ## Luci app
 CONFIG_PACKAGE_luci=y
 CONFIG_PACKAGE_luci-app-sqm=y
+
+## Full-cone NAT for fw4 (package/fullconenat-nft + patched libnftnl/nftables/firewall4)
+CONFIG_PACKAGE_kmod-nft-fullcone=y
+
+## Extra kernel modules that were missing compared to the installed system
+CONFIG_PACKAGE_kmod-macvlan=y
+CONFIG_PACKAGE_kmod-tun=y
+CONFIG_PACKAGE_kmod-ipt-ipset=y
+CONFIG_PACKAGE_kmod-nf-ipvs=y
+CONFIG_PACKAGE_kmod-nf-conncount=y
+CONFIG_PACKAGE_kmod-ip6tables=y
+CONFIG_PACKAGE_kmod-ipt-conntrack=y
+CONFIG_PACKAGE_kmod-ipt-conntrack-extra=y
+CONFIG_PACKAGE_kmod-ipt-core=y
+CONFIG_PACKAGE_kmod-ipt-ipopt=y
+CONFIG_PACKAGE_kmod-nf-ipt=y
+CONFIG_PACKAGE_kmod-nf-ipt6=y
+CONFIG_PACKAGE_kmod-nft-bridge=y
+CONFIG_PACKAGE_kmod-nft-compat=y

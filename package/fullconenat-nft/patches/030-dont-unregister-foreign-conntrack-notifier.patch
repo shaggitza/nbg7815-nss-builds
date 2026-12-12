@@ -1,0 +1,55 @@
+Subject: [PATCH] nft_fullcone: don't steal or tear down another conntrack event notifier
+
+Without CONFIG_NF_CONNTRACK_CHAIN_EVENTS (vanilla 6.6/6.12, also the
+qualcommax NSS kernels) each netns has a single conntrack event notifier
+slot. nft_fullcone_init() only registers when the slot is free, but it
+always reported success, so ct_event_notifier_registered was set even when
+the slot belonged to ctnetlink or qca-nss-ecm. When the last fullcone rule
+went away (fullcone disabled + fw4 restart, fw4 stop), the destroy path
+called nf_conntrack_unregister_notifier(), which clears the slot
+unconditionally, silently cutting ECM (or conntrackd via ctnetlink) off
+from conntrack destroy events.
+
+Record the busy slot as a registration failure (mappings are then reclaimed
+lazily, as the existing warning already said), and on destroy only clear
+the slot if it still points at our notifier.
+---
+--- a/src/nft_ext_fullcone.c
++++ b/src/nft_ext_fullcone.c
+@@ -162,8 +162,14 @@ static int nft_fullcone_init(const struct nft_ctx *ctx, const struct nft_expr *e
+ #endif
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0) && !defined(CONFIG_NF_CONNTRACK_CHAIN_EVENTS)
++		/* Without chain events there is a single notifier slot per netns
++		 * (ctnetlink, qca-nss-ecm, ...). Only take it when it is free,
++		 * and remember whether we did: claiming success here made the
++		 * destroy path below unregister somebody else's notifier. */
+ 		if (!READ_ONCE(ctx->net->ct.nf_conntrack_event_cb)) {
+ 			nf_conntrack_register_notifier(ctx->net, &ct_event_notifier);
++		} else {
++			register_ct_notifier_ret = -EBUSY;
+ 		}
+ #else
+ 		register_ct_notifier_ret = nf_conntrack_register_notifier(ctx->net, &ct_event_notifier);
+@@ -171,7 +177,7 @@ static int nft_fullcone_init(const struct nft_ctx *ctx, const struct nft_expr *e
+ 
+ 		if (register_ct_notifier_ret) {
+ 			/* non-zero means failure */
+-			pr_warn("failed to register a conntrack notifier. Disable active GC for mappings.\n");
++			pr_info("conntrack event notifier already in use (ctnetlink/ECM?), mappings are reclaimed lazily\n");
+ 		} else {
+ 			ct_event_notifier_registered = 1;
+ 			pr_debug("nft_fullcone_init(): ct_event_notifier registered\n");
+@@ -254,7 +260,11 @@ static void nft_fullcone_common_destory(const struct nft_ctx *ctx)
+ 	if (module_refer_count == 0) {
+ 		if (ct_event_notifier_registered) {
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0) && !defined(CONFIG_NF_CONNTRACK_CHAIN_EVENTS)
+-			nf_conntrack_unregister_notifier(ctx->net);
++			/* unregister clears the slot unconditionally: make sure it
++			 * is still ours (a later register, e.g. ctnetlink or ECM
++			 * loaded after us, replaces the pointer with a WARN) */
++			if (rcu_access_pointer(ctx->net->ct.nf_conntrack_event_cb) == &ct_event_notifier)
++				nf_conntrack_unregister_notifier(ctx->net);
+ #else
+ 			nf_conntrack_unregister_notifier(ctx->net, &ct_event_notifier);
+ #endif

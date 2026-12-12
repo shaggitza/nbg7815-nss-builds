@@ -1,0 +1,73 @@
+Subject: [PATCH] nf_nat_fullcone: SNAT hairpin flows from the original destination
+
+A LAN client that sends to one of the router's external addresses
+(WAN_IP:port_B) is DNATed by the prerouting fullcone lookup to the
+internal owner of that mapping. On the way out (postrouting, outgoing
+interface = another internal interface) the expression picked the
+source with inet_select_addr(out), i.e. the router's LAN address, so the
+peer saw the client as 192.168.x.1:random instead of its public mapping
+and ICE/STUN could not match it to the client's srflx candidate.
+
+When the connection was DNATed and its original destination is a local
+address, SNAT from that address instead. The existing int_src lookup then
+finds the client's mapping for that external address and reuses its
+external port (or allocates one, which is the normal full-cone result).
+masq_index is not set for these flows: the source is not an address of
+the outgoing device.
+
+Nothing changes for flows leaving through the WAN: their original
+destination is a remote address, or (port forwards) the reply never
+passes through this expression.
+---
+--- a/src/nf_nat_fullcone.c
++++ b/src/nf_nat_fullcone.c
+@@ -35,6 +35,8 @@
+ #include <net/addrconf.h>
+ #endif
+ 
++#include <net/route.h>
++
+ #include "nf_nat_fullcone.h"
+ 
+ /*
+@@ -1268,6 +1270,7 @@ static unsigned int nf_nat_handle_postrouting(u8 nfproto, struct sk_buff *skb, u
+ 	uint16_t port, original_port, want_port;
+ 	uint8_t protonum;
+ 	bool is_src_mapping_active;
++	bool hairpin = false;
+ 
+ 	/* NFPROTO specific def */
+ 	struct nat_mapping *mapping, *src_mapping;
+@@ -1313,7 +1316,20 @@ static unsigned int nf_nat_handle_postrouting(u8 nfproto, struct sk_buff *skb, u
+ 		}
+ 
+ 	} else {
+-		if (nfproto == NFPROTO_IPV4) {
++		if (nfproto == NFPROTO_IPV4 && (ct->status & IPS_DST_NAT) &&
++		    inet_addr_type(net, ct_tuple_origin->dst.u3.ip) == RTN_LOCAL) {
++			/* Hairpin: an internal client sent this flow to one of
++			 * our own (external) addresses and it was DNATed to
++			 * another internal host. SNAT from that same address
++			 * instead of the address of the outgoing (internal)
++			 * interface, so the mapping lookup below reuses the
++			 * client's existing external port and the peer sees the
++			 * client's public (server reflexive) address. */
++			newsrc = ct_tuple_origin->dst.u3.ip;
++			newrange->min_addr.ip = newsrc;
++			newrange->max_addr.ip = newsrc;
++			hairpin = true;
++		} else if (nfproto == NFPROTO_IPV4) {
+ 			rt = skb_rtable(skb);
+ 			nh = rt_nexthop(rt, ip_hdr(skb)->daddr);
+ 			newsrc = inet_select_addr(out, nh, RT_SCOPE_UNIVERSE);
+@@ -1335,7 +1351,9 @@ static unsigned int nf_nat_handle_postrouting(u8 nfproto, struct sk_buff *skb, u
+ #else
+ 		nat = nfct_nat(ct);
+ #endif
+-		if (likely(nat))
++		/* the hairpin source is not an address of 'out', so the
++		 * masquerade device-down cleanup must not apply to it */
++		if (likely(nat) && !hairpin)
+ 			nat->masq_index = out->ifindex;
+ 
+ 	}

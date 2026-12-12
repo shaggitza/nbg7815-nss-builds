@@ -3,3 +3,5 @@
 *.bin
 *.itb
 *.manifest
+/x86-24.10/out/
+/x86-24.10/work/

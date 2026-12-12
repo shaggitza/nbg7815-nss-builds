@@ -1,0 +1,33 @@
+# /etc/nftables.d/20-fullcone-hairpin.nft
+# Auto-included by fw4 inside "table inet fw4" (and kept by sysupgrade:
+# /etc/nftables.d/ is a firewall4 conffile directory).
+#
+# Full-cone hairpin: an internal client (any non-WAN interface) sends UDP to
+# one of the router's own addresses (typically the public WAN IP, which is
+# dynamic with PPPoE -- nothing here depends on its value):
+#   1. dstnat: the fullcone expression looks up the mapping that owns that
+#      external IP:port and DNATs to its internal owner (no mapping -> the
+#      packet is untouched and goes to the router itself, e.g. DNS).
+#   2. srcnat: the connection is SNATed (by our patched fullcone expression)
+#      from the same external IP, reusing the sender's own full-cone mapping,
+#      so the receiver sees the sender's public srflx address:port.
+# The forward accept is in fullcone-hairpin-forward.nft (fw4 forward chain).
+#
+# These base chains run after fw4's own nat chains (priority +5) and only see
+# connections fw4 did not NAT: port forwards / reflection keep precedence.
+
+set fullcone_wan_ifs {
+	type ifname
+	comment "WAN-side L3 devices (edit per gateway)"
+	elements = { "pppoe-wan" }
+}
+
+chain fullcone_hairpin_dstnat {
+	type nat hook prerouting priority dstnat + 5; policy accept;
+	iifname != @fullcone_wan_ifs meta nfproto ipv4 meta l4proto udp fib daddr type local fullcone comment "fullcone hairpin: internal -> own address -> mapping owner"
+}
+
+chain fullcone_hairpin_srcnat {
+	type nat hook postrouting priority srcnat + 5; policy accept;
+	iifname != @fullcone_wan_ifs oifname != @fullcone_wan_ifs meta nfproto ipv4 meta l4proto udp ct status dnat fullcone comment "fullcone hairpin: SNAT from the public address"
+}
