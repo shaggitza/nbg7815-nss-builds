@@ -69,6 +69,8 @@ add_kernel_syms
 make defconfig
 ./scripts/feeds update -a
 ./scripts/feeds install -a
+# packages the live router has (from the feeds too): only now are their symbols known
+cat ../config/router-packages >> .config
 make defconfig
 
 # sync the kernel config non-interactively (new symbols introduced by PWM)
@@ -89,3 +91,8 @@ echo "=== images ==="
 ls -l bin/targets/qualcommax/ipq807x/
 sha256sum bin/targets/qualcommax/ipq807x/*sysupgrade* > bin/targets/qualcommax/ipq807x/sha256sums.txt
 cat bin/targets/qualcommax/ipq807x/sha256sums.txt
+
+# every package from config/router-packages must be in the image
+missing=$(sed -n 's/^CONFIG_PACKAGE_\(.*\)=y$/\1/p' ../config/router-packages | while read -r p; do
+	grep -q "^$p " bin/targets/qualcommax/ipq807x/*.manifest || echo "$p"; done)
+[ -z "$missing" ] || { echo "missing from the image: $missing"; exit 1; }
