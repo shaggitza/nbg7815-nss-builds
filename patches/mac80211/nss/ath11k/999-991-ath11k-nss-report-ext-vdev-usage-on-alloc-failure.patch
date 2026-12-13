@@ -1,0 +1,67 @@
+From: shaggitza <shaggitza@users.noreply.github.com>
+Subject: [PATCH] wifi: ath11k: nss: report ext vdev usage when the NSS
+ firmware refuses an AP_VLAN/WDS ext vdev
+
+nss_dynamic_interface_alloc_node() returns -1 when the NSS firmware NACKs
+the allocation, and ath11k only logs "failed to allocate nss ext vdev",
+after which the whole radio fails to come up. The pool size lives in the
+closed NSS firmware, so count the ext vdevs ath11k holds on the soc and
+print the count, the interface and the type when the allocation fails.
+
+Signed-off-by: shaggitza <shaggitza@users.noreply.github.com>
+---
+diff --git a/drivers/net/wireless/ath/ath11k/nss.c b/drivers/net/wireless/ath/ath11k/nss.c
+index 5fe551d..efe6f66 100644
+--- a/drivers/net/wireless/ath/ath11k/nss.c
++++ b/drivers/net/wireless/ath/ath11k/nss.c
+@@ -3194,12 +3194,14 @@ static void ath11k_nss_ext_vdev_free(struct ath11k_vif *arvif)
+ 					arvif->nss.if_num,
+ 					arvif->nss.di_type);
+ 
+-	if (status != NSS_TX_SUCCESS)
++	if (status != NSS_TX_SUCCESS) {
+ 		ath11k_warn(ab, "failed to free nss ext vdev err:%d\n",
+ 			    status);
+-	else
++	} else {
++		atomic_dec(&ab->nss.ext_vdev_count);
+ 		ath11k_dbg(ab, ATH11K_DBG_NSS_WDS,
+ 			   "nss ext vdev interface deallocated\n");
++	}
+ }
+ 
+ static int ath11k_nss_ext_vdev_alloc(struct ath11k_vif *arvif,
+@@ -3217,10 +3219,19 @@ static int ath11k_nss_ext_vdev_alloc(struct ath11k_vif *arvif,
+ 	arvif->nss.di_type = di_type;
+ 	if_num = nss_dynamic_interface_alloc_node(di_type);
+ 	if (if_num < 0) {
+-		ath11k_warn(ab, "failed to allocate nss ext vdev\n");
++		/* The NSS firmware NACKed the dynamic interface allocation:
++		 * its ext vdev pool is exhausted. Report how many are in use
++		 * so the limit is visible without NSS debug logging.
++		 */
++		ath11k_warn(ab, "failed to allocate nss ext vdev for %s (%s): NSS firmware refused, %d ext vdevs already allocated on this soc\n",
++			    wdev->netdev ? netdev_name(wdev->netdev) : "?",
++			    di_type == NSS_DYNAMIC_INTERFACE_TYPE_WIFI_EXT_VDEV_WDS ?
++			    "wds" : "vlan",
++			    atomic_read(&ab->nss.ext_vdev_count));
+ 		return -EINVAL;
+ 	}
+ 
++	atomic_inc(&ab->nss.ext_vdev_count);
+ 	arvif->nss.if_num = if_num;
+ 	ath11k_dbg(ab, ATH11K_DBG_NSS_WDS,
+ 		   "nss ext vdev interface %pM di_type %d allocated if_num %d\n",
+diff --git a/drivers/net/wireless/ath/ath11k/nss.h b/drivers/net/wireless/ath/ath11k/nss.h
+index 9d4940c..211e97d 100644
+--- a/drivers/net/wireless/ath/ath11k/nss.h
++++ b/drivers/net/wireless/ath/ath11k/nss.h
+@@ -272,6 +272,8 @@ struct ath11k_soc_nss {
+ 	int response;
+ 	/* if nss_wifili_thread_scheme_alloc successfully allocated thread scheme */
+ 	bool thread_scheme_allocated;
++	/* NSS ext vdevs (AP_VLAN / WDS) currently allocated on this soc */
++	atomic_t ext_vdev_count;
+ 	/* Below is used for identifying allocated tx descriptors */
+ 	dma_addr_t tx_desc_paddr[ATH11K_NSS_MAX_NUMBER_OF_PAGE];
+ 	uint32_t * tx_desc_vaddr[ATH11K_NSS_MAX_NUMBER_OF_PAGE];

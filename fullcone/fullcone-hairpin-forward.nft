@@ -1,0 +1,5 @@
+# /etc/fullcone-hairpin-forward.nft -- fw4 include, position chain-prepend, chain forward
+# Accept the first packet of a hairpinned UDP flow (internal -> own address,
+# DNATed to another internal host). Without this the isolated zones' forward
+# policy rejects it. Replies are accepted by fw4's established rule.
+iifname != @fullcone_wan_ifs oifname != @fullcone_wan_ifs meta nfproto ipv4 meta l4proto udp ct state new ct status dnat accept comment "fullcone hairpin: accept internal -> own address -> internal"

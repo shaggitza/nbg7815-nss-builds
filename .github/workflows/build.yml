@@ -91,6 +91,9 @@ jobs:
               18 % floor above it and ramps to 100 % at 85 °C, instead of the stock 75 °C on/off
               controller
             - `ath11k`: `AP/VLAN` + `VLAN_OFFLOAD` enabled on both radios
+            - `ath11k`: a station already present on one BSS of a radio no longer blocks peer
+              creation on the other BSSes for 3 s each (fail fast + orphan peer cleanup +
+              per-MAC backoff), so one bad client cannot wedge hostapd on both bands
 
             ## ⚠️ Kernel modules (kmods) do NOT carry over
 
